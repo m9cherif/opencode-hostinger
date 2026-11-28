@@ -1,7 +1,7 @@
 "use strict";
 
 // ---------------------------------------------------------------------------
-// OpenCode web UI behind Hostinger Node.js hosting (v15).
+// OpenCode web UI behind Hostinger Node.js hosting (v16).
 //
 // Architecture and the way it was found
 // -------------------------------------
@@ -25,6 +25,16 @@
 // reach the child. So the public IPv4 is the transport; loopback stays as a
 // fast-failing fallback. v15 also puts the /__diag, /__probe and /__childlog
 // endpoints behind the same basic-auth password as OpenCode.
+//
+// v16: a redeploy must be invisible. lsnode (the Hostinger wrapper that runs
+// this file) used to SIGTERM every child of this worker when the worker went
+// away, and this file did the same in shutdown() - so every restart killed
+// the shared OpenCode child and the UI sat on "OpenCode is starting" for a
+// whole boot. Now the child is spawned detached with its output going
+// straight to a file, lsnode's exit-time killer and our own kill are gone,
+// and the next worker re-adopts the surviving child with an immediate probe
+// (plus a probe on demand before any request is allowed to see the waiting
+// page). The waiting page is last resort, for a child that is really down.
 // ---------------------------------------------------------------------------
 
 const { spawn } = require("node:child_process");
@@ -35,6 +45,20 @@ const path = require("node:path");
 const dns = require("node:dns");
 const https = require("node:https");
 const net = require("node:net");
+
+// Hostinger's lsnode wrapper supervises every child_process this worker
+// creates and registers an 'exit' handler that SIGTERMs them (and their
+// descendants) the moment the worker goes away. A redeploy restarts the
+// worker, so that handler is what used to drag the shared OpenCode child down
+// with it and put the UI on the "OpenCode is starting" screen for the whole
+// boot. The child has to OUTLIVE this worker and be re-adopted by the next
+// one, so drop only that handler (matched by its source; everything else lsnode
+// does stays in place).
+try {
+  for (const listener of process.listeners("exit")) {
+    if (String(listener).includes("killChildren")) process.removeListener("exit", listener);
+  }
+} catch {}
 
 // hPanel injects an environment snapshot at deploy time; a plain restart
 // keeps the old values. The protected .env is the source of truth on disk,
@@ -609,6 +633,13 @@ async function probeAll(reason) {
       state.probeFailures = 0;
     }
     state.phase = "serving";
+    // The child logs straight to its file now, so "the banner was printed"
+    // is no longer observable from here; an HTTP answer proves the same
+    // thing and is what every decision below actually relies on.
+    if (!bannerSeen) {
+      bannerSeen = true;
+      log(`OpenCode answering on ${childPort} (${reason}).`);
+    }
   } else {
     if (transport) log(`Transport ${state.transport} lost (${reason}): ${summary}`);
     transport = null;
@@ -616,6 +647,49 @@ async function probeAll(reason) {
     log(`No transport available (${reason}): ${summary}`);
   }
   return Boolean(ok);
+}
+
+// A request must never land on the "starting" screen while a healthy child is
+// already out there. Probe on demand - one probe at a time, at most one every
+// 300ms - and only fall back to the waiting page when the child really is
+// down. This is what makes a redeploy invisible: the next worker adopts the
+// child that survived the previous worker on the very first request.
+let probeInFlight = null;
+let lastProbeAt = 0;
+
+// Never hold a request longer than this waiting for a probe: a child that
+// accepts connections but does not answer would otherwise stall every
+// request for the full probe timeout before the waiting page shows.
+const ENSURE_TRANSPORT_MS = 1500;
+
+function ensureTransport(reason) {
+  if (transport) return Promise.resolve(true);
+  let probe = probeInFlight;
+  if (!probe) {
+    if (Date.now() - lastProbeAt < 300) return Promise.resolve(false);
+    lastProbeAt = Date.now();
+    probe = probeAll(reason)
+      .catch(() => false)
+      .then((ok) => {
+        probeInFlight = null;
+        return ok;
+      });
+    probeInFlight = probe;
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ENSURE_TRANSPORT_MS);
+    if (typeof timer.unref === "function") timer.unref();
+    probe.then(
+      (ok) => {
+        clearTimeout(timer);
+        resolve(Boolean(ok) || Boolean(transport));
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(false);
+      }
+    );
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -671,8 +745,8 @@ function deny(res) {
   res.end("Authentication required.\n");
 }
 
-function proxyRequest(req, res) {
-  state.req += 1;
+function proxyRequest(req, res, adopted) {
+  if (!adopted) state.req += 1;
   if (req.url === "/__diag" || req.url === "/__probe" || req.url === "/__childlog") {
     if (!authorized(req)) {
       deny(res);
@@ -699,7 +773,22 @@ function proxyRequest(req, res) {
     return;
   }
   if (!transport) {
-    serveWait(res, `Child port ${childPort} is not answering yet.`);
+    // Re-adoption path: a redeploy swapped this worker while the child kept
+    // running, so probe before giving up - the waiting page is only for a
+    // child that is genuinely not answering.
+    if (adopted) {
+      serveWait(res, `Child port ${childPort} is not answering yet.`);
+      return;
+    }
+    ensureTransport("request")
+      .then((ok) => {
+        if (res.headersSent || res.writableEnded) return;
+        if (ok) proxyRequest(req, res, true);
+        else serveWait(res, `Child port ${childPort} is not answering yet.`);
+      })
+      .catch(() => {
+        if (!res.headersSent) serveWait(res, `Child port ${childPort} is not answering yet.`);
+      });
     return;
   }
 
@@ -724,14 +813,31 @@ function proxyRequest(req, res) {
     if (!res.headersSent) serveWait(res, `Upstream error: ${error.message}`);
     else res.destroy();
   });
-  req.pipe(preq);
+  // The adopted retry arrives after an await: a body-less request has already
+  // emitted 'end' by then and piping it would never finish the upstream call.
+  if (req.readableEnded) preq.end();
+  else req.pipe(preq);
 }
 
 // WebSocket / upgrade passthrough.
-function proxyUpgrade(req, socket, head) {
+function proxyUpgrade(req, socket, head, adopted) {
   if (!transport) {
-    state.upgradeErr += 1;
-    socket.destroy();
+    const fail = () => {
+      state.upgradeErr += 1;
+      socket.destroy();
+    };
+    if (adopted) {
+      fail();
+      return;
+    }
+    // Same re-adoption as for plain requests: never drop a WebSocket while a
+    // healthy child is already serving.
+    ensureTransport("upgrade")
+      .then((ok) => {
+        if (ok && !socket.destroyed) proxyUpgrade(req, socket, head, true);
+        else fail();
+      })
+      .catch(fail);
     return;
   }
   const preq = http.request({ ...upstreamOptions(req), method: req.method });
@@ -781,7 +887,6 @@ let bannerSeen = false;
 let childStartedAt = 0;
 let spawnTimer = null;
 let shuttingDown = false;
-let childTail = "";
 let isSpawner = false;
 let lockHeartbeat = null;
 let spawnInProgress = false;
@@ -913,7 +1018,6 @@ function spawnChild(scan) {
   state.lastSpawn = new Date().toISOString();
   state.lastSpawnThreads = scan.ourTotalThreads;
   bannerSeen = false;
-  childTail = "";
   childStartedAt = Date.now();
   state.phase = "child-booting";
   const pids = readPidsCgroup();
@@ -921,15 +1025,43 @@ function spawnChild(scan) {
     `Spawning OpenCode on 0.0.0.0:${childPort} (spawn #${state.spawnCount}) threads=${scan.ourTotalThreads} procs=${scan.procs.length} pids=${pids.current || "?"}/${pids.max || "?"}`
   );
 
+  // The child must OUTLIVE this worker: a redeploy restarts the worker and
+  // the next one has to re-adopt the still-running OpenCode instead of booting
+  // a new one behind the "starting" screen.
+  //   - detached: its own process group, so a signal aimed at this worker's
+  //     group cannot reach it;
+  //   - stdout/stderr go straight into the log file: a pipe whose read end
+  //     dies with this worker would kill the child with EPIPE the moment it
+  //     logs anything during the restart window (and a panic message is
+  //     written by the child itself, so nothing is lost to batching).
+  let logFd = null;
+  try {
+    logFd = fs.openSync(childLogFile, "a");
+  } catch {}
   child = spawn(binary, ["web", "--hostname", "0.0.0.0", "--port", String(childPort)], {
     cwd: workdir,
     env: childEnv(),
-    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+    stdio: ["ignore", logFd === null ? "ignore" : logFd, logFd === null ? "ignore" : logFd],
   });
+  if (logFd !== null) {
+    try {
+      fs.closeSync(logFd);
+    } catch {}
+  }
   childRunning = true;
 
-  child.stdout.on("data", (d) => handleChildOutput(String(d)));
-  child.stderr.on("data", (d) => handleChildOutput(String(d)));
+  // No banner text to watch any more (output goes to the file), so readiness
+  // is established by probing the port: once a second for the first 90s.
+  const bootProbe = () => {
+    if (shuttingDown || !childRunning) return;
+    probeAll("spawn")
+      .then((ok) => {
+        if (!ok && Date.now() - childStartedAt < 90000) setTimeout(bootProbe, 1000).unref();
+      })
+      .catch(() => {});
+  };
+  setTimeout(bootProbe, 700).unref();
 
   child.once("error", (error) => {
     childRunning = false;
@@ -947,7 +1079,7 @@ function spawnChild(scan) {
     bannerSeen = false;
     const scanNow = readProcScan();
     state.lastExit = `code=${code} signal=${signal || "none"} uptime=${uptime}ms`;
-    const tail = childTail.slice(-400).replace(/\s+/g, " ");
+    const tail = readChildLogTail();
     log(
       `OpenCode exited. ${state.lastExit} threadsAtSpawn=${state.lastSpawnThreads} threadsNow=${scanNow.ourTotalThreads} tail=${JSON.stringify(tail)}`
     );
@@ -962,32 +1094,27 @@ function spawnChild(scan) {
   });
 }
 
-function handleChildOutput(text) {
-  if (childTail.length < 8000) childTail += text;
-
-  // Write through synchronously: a Bun panic exits with SIGABRT immediately
-  // after printing, so a batched writer loses the one message we need.
-  const lines = text.split(/\r?\n/).filter((l) => l.trim());
-  if (lines.length) {
-    try {
-      fs.appendFileSync(childLogFile, lines.map((l) => `[c] ${l.trim()}`).join("\n") + "\n");
-      const size = fs.statSync(childLogFile).size;
-      if (size > 120000) {
-        const keep = fs.readFileSync(childLogFile, "utf8").slice(-100000);
-        fs.writeFileSync(childLogFile, keep, "utf8");
-      }
-    } catch {}
-    for (const line of lines) log(`CHILD: ${line.trim().slice(0, 300)}`);
+// The child writes its own output straight into childLogFile (no pipe
+// through this worker, see spawnChild), so diagnostics read the file instead
+// of a stream buffer.
+function readChildLogTail() {
+  try {
+    return fs.readFileSync(childLogFile, "utf8").slice(-400).replace(/\s+/g, " ");
+  } catch {
+    return "";
   }
+}
 
-  if (!bannerSeen && /Web interface:|Local access:/.test(text)) {
-    bannerSeen = true;
-    state.consecutiveFailures = 0;
-    log(`OpenCode banner seen (child listening on ${childPort}); probing transports.`);
-    setTimeout(() => {
-      probeAll("banner").catch(() => {});
-    }, 500).unref();
-  }
+// Keep that log bounded. The child's fd is opened with O_APPEND, so
+// truncating underneath it is safe: its next write lands at the new end.
+function rotateChildLog() {
+  try {
+    const size = fs.statSync(childLogFile).size;
+    if (size > 200000) {
+      const keep = fs.readFileSync(childLogFile, "utf8").slice(-120000);
+      fs.writeFileSync(childLogFile, keep, "utf8");
+    }
+  } catch {}
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,15 +1194,16 @@ killLeechers();
 isSpawner = acquireLock();
 writeDiag("startup");
 
-// The child is shared, so even non-spawner workers probe it.
-setTimeout(() => {
-  probeAll("startup")
-    .then((ok) => {
-      if (!ok) scheduleSpawn(100);
-      else state.phase = "serving";
-    })
-    .catch(() => {});
-}, 1500).unref();
+// The child can already be alive: it outlives this worker across a redeploy,
+// so probe IMMEDIATELY - every millisecond before the first probe is a
+// request that would otherwise land on the "starting" screen. Only when
+// nothing answers do we take the spawner slot and boot a child.
+probeAll("startup")
+  .then((ok) => {
+    if (ok) state.phase = "serving";
+    else scheduleSpawn(50);
+  })
+  .catch(() => scheduleSpawn(50));
 
 dns.promises
   .resolve4("opencode1.chrif.net")
@@ -1136,6 +1264,7 @@ keepalivePing();
 
 setInterval(async () => {
   if (shuttingDown) return;
+  rotateChildLog();
   const scan = readProcScan();
   if (scan.ourTotalThreads > PRESSURE_THREADS) {
     log(`Thread pressure (${scan.ourTotalThreads} > ${PRESSURE_THREADS}); reaping.`);
@@ -1165,9 +1294,16 @@ setInterval(async () => {
   }
   if (state.probeFailures >= 3 && childRunning && Date.now() - childStartedAt > 15000) {
     log(`Child pid=${child && child.pid} not answering after banner; killing it.`);
+    // The child is detached (its own process group), so take the group down
+    // with it - otherwise its own subprocesses would be left behind.
     try {
-      child.kill("SIGKILL");
-    } catch {}
+      if (child && child.pid) process.kill(-child.pid, "SIGKILL");
+      else if (child) child.kill("SIGKILL");
+    } catch {
+      try {
+        if (child) child.kill("SIGKILL");
+      } catch {}
+    }
   }
   writeDiag("probe-fail");
 }, PROBE_INTERVAL_MS).unref();
@@ -1175,19 +1311,29 @@ setInterval(async () => {
 function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
-  log(`Received ${signal}; stopping.`);
+  log(`Received ${signal}; keeping the OpenCode child alive for the next worker.`);
   if (spawnTimer) clearTimeout(spawnTimer);
   stopLockHeartbeat();
-  if (child && isSpawner) {
-    try {
-      child.kill(signal);
-    } catch {}
-    releaseLock();
-  }
+  if (isSpawner) releaseLock();
+  // The child is detached and must outlive us. Unref it so this worker can
+  // actually exit: a still-referenced child would keep the event loop alive
+  // and the web server would have to SIGKILL us, which delays the restart.
+  try {
+    if (child) child.unref();
+  } catch {}
   try {
     server.close();
   } catch {}
+  // Give in-flight requests a moment, then leave; lsnode's exit handler that
+  // used to kill the child here has been removed at startup.
+  setTimeout(() => process.exit(0), 3000).unref();
 }
 
-process.once("SIGTERM", () => shutdown("SIGTERM"));
-process.once("SIGINT", () => shutdown("SIGINT"));
+// Handle every signal lsnode itself reacts to, not just TERM/INT: lsnode
+// skips its own "kill the children" routine as long as the application has
+// its own handler for that signal (process.listenerCount(name) > 1). With a
+// handler for SIGHUP/SIGQUIT too, a restart signalled with either of them
+// also leaves the shared child alone. shutdown() is idempotent.
+for (const sig of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) {
+  process.on(sig, () => shutdown(sig));
+}
