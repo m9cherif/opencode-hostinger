@@ -1132,7 +1132,7 @@ function buildDiagText(note) {
   lines.push(`pids.max=${pids.max || "?"} pids.current=${pids.current || "?"} pidsSource=${pids.source || pids.cgroupLine || "?"}`);
   lines.push(`disk=${JSON.stringify(disk)}`);
   lines.push(
-    `phase=${state.phase} publicPort=${port} childPort=${childPort} listening=${state.listening} child=${childRunning ? (child && child.pid) || "?" : "down"} banner=${bannerSeen} spawns=${state.spawnCount} threadsAtSpawn=${state.lastSpawnThreads} failures=${state.consecutiveFailures} locks=${state.lock} spawner=${isSpawner} workspace=${workdir}`
+    `phase=${state.phase} publicPort=${port} childPort=${childPort} listening=${state.listening} child=${childRunning && child ? child.pid : transport ? "adopted" : "down"} banner=${bannerSeen} spawns=${state.spawnCount} threadsAtSpawn=${state.lastSpawnThreads} failures=${state.consecutiveFailures} locks=${state.lock} spawner=${isSpawner} workspace=${workdir}`
   );
   lines.push(`transport=${state.transport || "none"} since=${state.transportSince || "-"} probeFailures=${state.probeFailures}`);
   const ka = state.keepalive;
